@@ -7,6 +7,7 @@
 #ifndef MAMBA_DL_MIRROR_IMPL_HPP
 #define MAMBA_DL_MIRROR_IMPL_HPP
 
+#include <mutex>
 #include <unordered_map>
 
 #include "mamba/download/mirror.hpp"
@@ -88,6 +89,8 @@ namespace mamba::download
         MirrorRequest
         build_authentication_request(const Request& initial_request, const std::string& split_path) const;
 
+        MirrorRequest build_auth_challenge_request(const Request& initial_request) const;
+
         MirrorRequest build_manifest_request(
             const Request& initial_request,
             const std::string& split_path,
@@ -98,8 +101,10 @@ namespace mamba::download
         build_blob_request(const Request& initial_request, const std::string& split_path) const;
 
         bool need_authentication() const;
+        bool needs_auth_challenge() const;
         std::string get_repo(const std::string& repo) const;
         std::string get_authentication_url(const std::string& repo) const;
+        std::string resolve_authentication_url(const std::string& repo) const;
         std::string get_authentication_header(const std::string& token) const;
         std::string get_manifest_url(const std::string& repo, const std::string& reference) const;
         std::string get_blob_url(const std::string& repo, const std::string& sha256sum) const;
@@ -110,6 +115,10 @@ namespace mamba::download
         std::string m_scope;
         std::string m_username;
         std::string m_password;
+        mutable std::mutex m_auth_mutex;
+        mutable bool m_auth_probed = false;
+        mutable std::string m_auth_realm;
+        mutable std::string m_auth_service;
         mutable std::unordered_map<std::string, std::unique_ptr<ArtifactData>> m_path_map;
     };
 }

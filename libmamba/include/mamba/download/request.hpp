@@ -49,6 +49,9 @@ namespace mamba::download
         std::string etag = "";
         std::string last_modified = "";
         std::size_t attempt_number = std::size_t(1);
+        // Value of the WWW-Authenticate header, when the server sent one.
+        // OCI registries advertise their token service here.
+        std::string www_authenticate = "";
     };
 
     struct Error

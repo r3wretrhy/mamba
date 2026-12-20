@@ -4,6 +4,9 @@
 //
 // The full license is in the file LICENSE, distributed with this software.
 
+#include <mutex>
+#include <optional>
+
 #include "mamba/core/logging.hpp"
 #include "mamba/core/output.hpp"
 #include "mamba/util/string.hpp"
@@ -137,6 +140,207 @@ namespace mamba::download
                 return nl::json::object();
             }
         }
+
+        struct BearerAuth
+        {
+            std::string realm;
+            std::string service;
+        };
+
+        // Parse one Bearer challenge from a WWW-Authenticate value.
+        // Parameter names are case-insensitive. `scope` from the challenge is ignored:
+        // a probe of `/v2/` often advertises a placeholder repository.
+        std::optional<BearerAuth> parse_bearer_challenge(std::string_view header)
+        {
+            const auto is_ows = [](char c) { return c == ' ' || c == '\t'; };
+            std::size_t i = 0;
+            const std::size_t size = header.size();
+
+            auto skip_ows = [&]()
+            {
+                while (i < size && is_ows(header[i]))
+                {
+                    ++i;
+                }
+            };
+
+            auto skip_scheme = [&]()
+            {
+                bool quoted = false;
+                while (i < size)
+                {
+                    const char c = header[i];
+                    if (c == '"')
+                    {
+                        quoted = !quoted;
+                        ++i;
+                        continue;
+                    }
+                    if (c == '\\' && quoted && (i + 1) < size)
+                    {
+                        i += std::size_t{ 2 };
+                        continue;
+                    }
+                    if (c == ',' && !quoted)
+                    {
+                        ++i;
+                        return;
+                    }
+                    ++i;
+                }
+            };
+
+            while (i < size)
+            {
+                skip_ows();
+                if (i >= size)
+                {
+                    break;
+                }
+                if (header[i] == ',')
+                {
+                    ++i;
+                    continue;
+                }
+
+                const std::size_t scheme_begin = i;
+                while (i < size && !is_ows(header[i]) && header[i] != ',')
+                {
+                    ++i;
+                }
+                const auto scheme = util::to_lower(header.substr(scheme_begin, i - scheme_begin));
+                if (scheme != "bearer")
+                {
+                    skip_scheme();
+                    continue;
+                }
+
+                BearerAuth auth;
+                while (i < size)
+                {
+                    skip_ows();
+                    if (i >= size)
+                    {
+                        break;
+                    }
+                    if (header[i] == ',')
+                    {
+                        std::size_t look = i + 1;
+                        while (look < size && is_ows(header[look]))
+                        {
+                            ++look;
+                        }
+                        std::size_t key_end = look;
+                        while (key_end < size && header[key_end] != '=' && header[key_end] != ','
+                               && !is_ows(header[key_end]))
+                        {
+                            ++key_end;
+                        }
+                        std::size_t after_key = key_end;
+                        while (after_key < size && is_ows(header[after_key]))
+                        {
+                            ++after_key;
+                        }
+                        if (after_key >= size || header[after_key] != '=')
+                        {
+                            break;
+                        }
+                        ++i;
+                        continue;
+                    }
+
+                    const std::size_t key_begin = i;
+                    while (i < size && header[i] != '=' && !is_ows(header[i]) && header[i] != ',')
+                    {
+                        ++i;
+                    }
+                    const auto key = util::to_lower(header.substr(key_begin, i - key_begin));
+                    skip_ows();
+                    if (i >= size || header[i] != '=')
+                    {
+                        break;
+                    }
+                    ++i;
+                    skip_ows();
+
+                    std::string value;
+                    if (i < size && header[i] == '"')
+                    {
+                        ++i;
+                        while (i < size && header[i] != '"')
+                        {
+                            if (header[i] == '\\' && (i + 1) < size)
+                            {
+                                value.push_back(header[i + 1]);
+                                i += std::size_t{ 2 };
+                            }
+                            else
+                            {
+                                value.push_back(header[i]);
+                                ++i;
+                            }
+                        }
+                        if (i < size && header[i] == '"')
+                        {
+                            ++i;
+                        }
+                    }
+                    else
+                    {
+                        const std::size_t value_begin = i;
+                        while (i < size && header[i] != ',' && !is_ows(header[i]))
+                        {
+                            ++i;
+                        }
+                        value = std::string(header.substr(value_begin, i - value_begin));
+                    }
+
+                    if (key == "realm")
+                    {
+                        auth.realm = std::move(value);
+                    }
+                    else if (key == "service")
+                    {
+                        auth.service = std::move(value);
+                    }
+                }
+
+                if (!auth.realm.empty())
+                {
+                    return auth;
+                }
+            }
+            return std::nullopt;
+        }
+
+        std::string bearer_token_url(const BearerAuth& auth, std::string_view scope)
+        {
+            std::string url = auth.realm;
+            auto append_query = [&url](std::string_view key, std::string_view value)
+            {
+                url.push_back(url.find('?') == std::string::npos ? '?' : '&');
+                url.append(key);
+                url.push_back('=');
+                url.append(value);
+            };
+            if (!auth.service.empty())
+            {
+                append_query("service", auth.service);
+            }
+            append_query("scope", scope);
+            return url;
+        }
+
+        std::string oci_registry_url(const util::URL& url)
+        {
+            std::string registry = util::concat("https://", url.host());
+            if (!url.port().empty())
+            {
+                registry.push_back(':');
+                registry.append(url.port());
+            }
+            return registry;
+        }
     }
 
     OCIMirror::OCIMirror(
@@ -188,6 +392,13 @@ namespace mamba::download
 
         if (data->token.empty())
         {
+            // Discover the token service from WWW-Authenticate. ghcr.io happens to
+            // serve tokens at `/token`, but Harbor and other registries do not.
+            if (needs_auth_challenge())
+            {
+                req_gen.push_back([this](const Request& dl_request, const Content*)
+                                  { return build_auth_challenge_request(dl_request); });
+            }
             req_gen.push_back([this, split_path](const Request& dl_request, const Content*)
                               { return build_authentication_request(dl_request, split_path); });
         }
@@ -224,7 +435,7 @@ namespace mamba::download
     ) const
     {
         ArtifactData* data = get_artifact_data(split_path);
-        std::string auth_url = get_authentication_url(split_path);
+        std::string auth_url = resolve_authentication_url(split_path);
         MirrorRequest req(initial_request.name, auth_url);
 
         req.username = m_username;
@@ -246,6 +457,28 @@ namespace mamba::download
                     mamba_error_code::download_content
                 );
             }
+        };
+        return req;
+    }
+
+    MirrorRequest OCIMirror::build_auth_challenge_request(const Request& initial_request) const
+    {
+        MirrorRequest req(initial_request.name, fmt::format("{}/v2/", m_url));
+        req.allow_unauthorized = true;
+        req.on_success = [this](const Success& success) -> expected_t<void>
+        {
+            std::string realm;
+            std::string service;
+            if (const auto challenge = utils::parse_bearer_challenge(success.www_authenticate))
+            {
+                realm = challenge->realm;
+                service = challenge->service;
+            }
+            const std::scoped_lock lock(m_auth_mutex);
+            m_auth_probed = true;
+            m_auth_realm = std::move(realm);
+            m_auth_service = std::move(service);
+            return expected_t<void>();
         };
         return req;
     }
@@ -312,6 +545,31 @@ namespace mamba::download
     bool OCIMirror::need_authentication() const
     {
         return !m_username.empty() && !m_password.empty();
+    }
+
+    bool OCIMirror::needs_auth_challenge() const
+    {
+        const std::scoped_lock lock(m_auth_mutex);
+        return !m_auth_probed;
+    }
+
+    std::string OCIMirror::resolve_authentication_url(const std::string& repo) const
+    {
+        std::string realm;
+        std::string service;
+        {
+            const std::scoped_lock lock(m_auth_mutex);
+            realm = m_auth_realm;
+            service = m_auth_service;
+        }
+        if (realm.empty())
+        {
+            return get_authentication_url(repo);
+        }
+        return utils::bearer_token_url(
+            utils::BearerAuth{ realm, service },
+            fmt::format("repository:{}:{}", get_repo(repo), m_scope)
+        );
     }
 
     std::string OCIMirror::get_repo(const std::string& repo) const
@@ -396,9 +654,10 @@ namespace mamba::download
         else if (url.starts_with("oci://"))
         {
             const auto parsed_url = util::URL::parse(url).value();
+            // `oci://` is not a transport scheme. Keep the registry port so a
+            // non-443 Harbor (or similar) is not contacted on port 443.
             return std::make_unique<OCIMirror>(
-                util::concat("https://", parsed_url.host()),  // we use "https" as scheme instead
-                                                              // of "oci"
+                utils::oci_registry_url(parsed_url),
                 std::string(util::lstrip(parsed_url.path(), "/")),
                 "pull"
             );
