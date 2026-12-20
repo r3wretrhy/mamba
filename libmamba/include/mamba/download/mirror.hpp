@@ -45,6 +45,9 @@ namespace mamba::download
         bool is_repodata_zst;
         std::string username = {};
         std::string password = {};
+        // When set, HTTP 401 is reported as success so the caller can read
+        // WWW-Authenticate. Used by the OCI registry discovery probe.
+        bool allow_unauthorized = false;
 
         MirrorRequest(
             std::string_view name,

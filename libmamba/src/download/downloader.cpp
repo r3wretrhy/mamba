@@ -263,6 +263,7 @@ namespace mamba::download
         std::string m_cache_control;
         std::string m_etag;
         std::string m_last_modified;
+        std::string m_www_authenticate;
     };
 
     DownloadAttempt::DownloadAttempt(
@@ -360,7 +361,11 @@ namespace mamba::download
         else
         {
             TransferData data = get_transfer_data();
-            if (!is_http_status_ok(data.http_status))
+            // OCI discovery does `GET /v2/` and needs the Bearer challenge carried
+            // by the 401 response. Other requests still treat 401 as failure.
+            const bool unauthorized_challenge = p_request->allow_unauthorized
+                                                && data.http_status == 401;
+            if (!is_http_status_ok(data.http_status) && !unauthorized_challenge)
             {
                 Error error = build_download_error(std::move(data));
                 clean_attempt(downloader, true);
@@ -396,6 +401,7 @@ namespace mamba::download
         m_cache_control.clear();
         m_etag.clear();
         m_last_modified.clear();
+        m_www_authenticate.clear();
     }
 
     void DownloadAttempt::Impl::invoke_progress_callback(const Event& event) const
@@ -633,6 +639,14 @@ namespace mamba::download
             {
                 s->m_last_modified = value;
             }
+            else if (lkey == "www-authenticate")
+            {
+                if (!s->m_www_authenticate.empty())
+                {
+                    s->m_www_authenticate += ", ";
+                }
+                s->m_www_authenticate.append(value);
+            }
         }
 
         return buffer_size;
@@ -751,11 +765,13 @@ namespace mamba::download
             content = Buffer{ std::move(m_response) };
         }
 
-        return { /*.content = */ std::move(content),
-                 /*.transfer = */ std::move(data),
-                 /*.cache_control = */ m_cache_control,
-                 /*.etag = */ m_etag,
-                 /*.last_modified = */ m_last_modified };
+        Success success{ /*.content = */ std::move(content),
+                         /*.transfer = */ std::move(data),
+                         /*.cache_control = */ m_cache_control,
+                         /*.etag = */ m_etag,
+                         /*.last_modified = */ m_last_modified };
+        success.www_authenticate = m_www_authenticate;
+        return success;
     }
 
     /********************************
